@@ -46,6 +46,38 @@ from app.utils.tracing import CloudTraceLoggingSpanExporter
 from app.utils.typing import Feedback
 
 
+class VertexAiA2aAgentExecutor(A2aAgentExecutor):
+    """A2A Agent Executor compatible with VertexAiSessionService."""
+
+    async def _prepare_session(
+        self, context: Any, run_args: dict[str, Any], runner: Runner
+    ) -> Any:
+        if isinstance(runner.session_service, VertexAiSessionService):
+            sessions_response = await runner.session_service.list_sessions(
+                app_name=runner.app_name,
+                user_id=run_args["user_id"],
+            )
+
+            if sessions_response.sessions:
+                session = sorted(
+                    sessions_response.sessions,
+                    key=lambda s: s.last_update_time,
+                    reverse=True,
+                )[0]
+            else:
+                session = await runner.session_service.create_session(
+                    app_name=runner.app_name,
+                    user_id=run_args["user_id"],
+                    state={},
+                    session_id=None,
+                )
+
+            run_args["session_id"] = session.id
+            return session
+        else:
+            return await super()._prepare_session(context, run_args, runner)
+
+
 class AgentEngineApp(A2aAgent):
     @staticmethod
     async def create(
@@ -67,7 +99,9 @@ class AgentEngineApp(A2aAgent):
             )
 
         return AgentEngineApp(
-            agent_executor_builder=lambda: A2aAgentExecutor(runner=create_runner()),
+            agent_executor_builder=lambda: VertexAiA2aAgentExecutor(
+                runner=create_runner()
+            ),
             agent_card=await AgentEngineApp.build_agent_card(app=app),
         )
 
