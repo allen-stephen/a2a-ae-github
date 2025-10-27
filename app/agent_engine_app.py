@@ -22,6 +22,11 @@ from typing import Any
 import click
 import google.auth
 import vertexai
+from a2a.auth.user import UnauthenticatedUser
+from a2a.extensions.common import HTTP_EXTENSION_HEADER, get_requested_extensions
+from a2a.server.apps.jsonrpc import CallContextBuilder
+from a2a.server.apps.rest.rest_adapter import RESTAdapter
+from a2a.server.context import ServerCallContext
 from a2a.types import AgentCapabilities, AgentCard, TransportProtocol
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.a2a.utils.agent_card_builder import AgentCardBuilder
@@ -32,10 +37,12 @@ from google.adk.sessions import VertexAiSessionService
 from google.cloud import logging as google_cloud_logging
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider, export
+from starlette.requests import Request
 from vertexai._genai.types import AgentEngine, AgentEngineConfig
 from vertexai.preview.reasoning_engines import A2aAgent
 
 from app.agent import app
+from app.utils.auth import AuthenticatedUser
 from app.utils.deployment import (
     parse_env_vars,
     print_deployment_success,
@@ -46,36 +53,24 @@ from app.utils.tracing import CloudTraceLoggingSpanExporter
 from app.utils.typing import Feedback
 
 
-class VertexAiA2aAgentExecutor(A2aAgentExecutor):
-    """A2A Agent Executor compatible with VertexAiSessionService."""
+class AgentEngineCallContextBuilder(CallContextBuilder):
+    """Custom CallContextBuilder that extracts a user id from the X-User-Id header."""
 
-    async def _prepare_session(
-        self, context: Any, run_args: dict[str, Any], runner: Runner
-    ) -> Any:
-        if isinstance(runner.session_service, VertexAiSessionService):
-            sessions_response = await runner.session_service.list_sessions(
-                app_name=runner.app_name,
-                user_id=run_args["user_id"],
-            )
+    def build(self, request: Request) -> ServerCallContext:
+        """Builds a ServerCallContext from a Starlette Request."""
+        user_id = request.headers.get("X-User-Id")
 
-            if sessions_response.sessions:
-                session = sorted(
-                    sessions_response.sessions,
-                    key=lambda s: s.last_update_time,
-                    reverse=True,
-                )[0]
-            else:
-                session = await runner.session_service.create_session(
-                    app_name=runner.app_name,
-                    user_id=run_args["user_id"],
-                    state={},
-                    session_id=None,
-                )
+        # Users are authenticated via Agent Engine's service account authentication.
+        # The X-User-Id header provides the end-user identifier that aligns with Vertex AI Session Service.
+        user = AuthenticatedUser(user_id) if user_id else UnauthenticatedUser()
 
-            run_args["session_id"] = session.id
-            return session
-        else:
-            return await super()._prepare_session(context, run_args, runner)
+        return ServerCallContext(
+            user=user,
+            state={},
+            requested_extensions=get_requested_extensions(
+                request.headers.getlist(HTTP_EXTENSION_HEADER)
+            ),
+        )
 
 
 class AgentEngineApp(A2aAgent):
@@ -99,9 +94,7 @@ class AgentEngineApp(A2aAgent):
             )
 
         return AgentEngineApp(
-            agent_executor_builder=lambda: VertexAiA2aAgentExecutor(
-                runner=create_runner()
-            ),
+            agent_executor_builder=lambda: A2aAgentExecutor(runner=create_runner()),
             agent_card=await AgentEngineApp.build_agent_card(app=app),
         )
 
@@ -121,10 +114,15 @@ class AgentEngineApp(A2aAgent):
         return agent_card
 
     def set_up(self) -> None:
-        """Set up logging and tracing for the agent engine app."""
-        import logging
+        """Set up logging, tracing, and custom context builder for the agent engine app."""
 
         super().set_up()
+        self.a2a_rest_adapter = RESTAdapter(  # type: ignore[assignment]
+            agent_card=self.agent_card,
+            http_handler=self.request_handler,
+            extended_agent_card=self._tmpl_attrs.get("extended_agent_card"),
+            context_builder=AgentEngineCallContextBuilder(),
+        )
         logging.basicConfig(level=logging.INFO)
         logging_client = google_cloud_logging.Client()
         self.logger = logging_client.logger(__name__)
